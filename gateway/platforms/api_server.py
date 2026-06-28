@@ -4156,6 +4156,130 @@ class APIServerAdapter(BasePlatformAdapter):
             "resolved": resolved,
         })
 
+    def _resolve_live_adapter(self, platform: "Platform"):
+        """Return the live gateway adapter for *platform*, or ``None``.
+
+        Resolves through the running gateway runner (``gateway.run``) so the
+        approval prompt is rendered by the same long-lived adapter instance
+        that owns the platform connection. Returns ``None`` from cron /
+        standalone contexts where no runner is active. Split out as a method
+        so tests can patch it with a mock adapter.
+        """
+        try:
+            from gateway.run import _gateway_runner_ref
+            runner = _gateway_runner_ref()
+        except Exception:
+            return None
+        if runner is None:
+            return None
+        return getattr(runner, "adapters", {}).get(platform)
+
+    async def _handle_matilde_approval(self, request: "web.Request") -> "web.Response":
+        """POST /matilde/approval — render a stateless Matilde approval prompt.
+
+        Inbound seam for matilde-core (bead MATILDE-wbk): given a correlation
+        token and a target chat, render a buttoned approval prompt on the live
+        Telegram adapter via :meth:`TelegramAdapter.send_matilde_approval`.
+        Stateless by construction — the ``corrToken`` is carried inside each
+        button's ``callback_data`` (``matilde:<corrToken>:<decision>``); the
+        fork holds no per-approval state.
+
+        Request JSON contract::
+
+            {
+              "channelRef": "telegram:<chatId>",   # OR "chatId": "<chatId>"
+              "corrToken":  "<opaque correlation token>",   # required
+              "options":    ["approve", "reject"],          # optional
+              "message":    "Awaiting approval..."          # optional
+            }
+
+        Responses::
+
+            200  {"success": true,  "messageId": "<telegram message id>"}
+            400  {"success": false, "error": "<reason>"}   # bad/missing body
+            401  (OpenAI-style)                            # bad/missing bearer
+            502  {"success": false, "error": "<reason>"}   # no live adapter / send failed
+
+        Auth reuses the API server's ``API_SERVER_KEY`` bearer convention
+        (:meth:`_check_auth`). When no key is configured the route relies on
+        the private network / netns isolation (finalized in bead at4).
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"success": False, "error": "Invalid JSON"}, status=400
+            )
+
+        corr_token = str(body.get("corrToken", "")).strip()
+        if not corr_token:
+            return web.json_response(
+                {"success": False, "error": "corrToken is required"}, status=400
+            )
+
+        # Resolve the target chat. Accept an explicit ``chatId`` or a
+        # ``channelRef`` of the form ``telegram:<chatId>``. The platform
+        # prefix is informational today (Telegram is the only adapter with a
+        # Matilde approval surface); strip it to recover the chat id.
+        chat_id = body.get("chatId")
+        channel_ref = body.get("channelRef")
+        if not chat_id and channel_ref:
+            ref = str(channel_ref)
+            chat_id = ref.split(":", 1)[1] if ":" in ref else ref
+        if not chat_id:
+            return web.json_response(
+                {"success": False, "error": "channelRef or chatId is required"},
+                status=400,
+            )
+
+        options = body.get("options")
+        if options is not None and not isinstance(options, list):
+            return web.json_response(
+                {"success": False, "error": "options must be a list of strings"},
+                status=400,
+            )
+        message = body.get("message", "Awaiting approval...")
+
+        adapter = self._resolve_live_adapter(Platform.TELEGRAM)
+        if adapter is None or not hasattr(adapter, "send_matilde_approval"):
+            return web.json_response(
+                {
+                    "success": False,
+                    "error": "No live Telegram adapter in the running gateway",
+                },
+                status=502,
+            )
+
+        try:
+            result = await adapter.send_matilde_approval(
+                chat_id=str(chat_id),
+                corrToken=corr_token,
+                options=options,
+                message=message,
+            )
+        except Exception as exc:
+            logger.exception("[api_server] matilde approval send failed")
+            return web.json_response(
+                {"success": False, "error": str(exc)}, status=502
+            )
+
+        if not getattr(result, "success", False):
+            return web.json_response(
+                {
+                    "success": False,
+                    "error": getattr(result, "error", None) or "send failed",
+                },
+                status=502,
+            )
+
+        return web.json_response(
+            {"success": True, "messageId": getattr(result, "message_id", None)}
+        )
+
     async def _handle_stop_run(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs/{run_id}/stop — interrupt a running agent."""
         auth_err = self._check_auth(request)
@@ -4286,6 +4410,10 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
             self._app.router.add_post("/v1/runs/{run_id}/approval", self._handle_run_approval)
             self._app.router.add_post("/v1/runs/{run_id}/stop", self._handle_stop_run)
+            # Matilde deterministic-approval seam: matilde-core POSTs here to
+            # render a stateless buttoned approval prompt on a chat platform
+            # (currently Telegram). Contract consumed by bead MATILDE-wbk.
+            self._app.router.add_post("/matilde/approval", self._handle_matilde_approval)
             # Store the adapter after native routes are registered. Local Hermes-Relay
             # bootstrap shims use this key as a feature-detection hook; registering
             # native routes first lets those shims no-op instead of shadowing the
