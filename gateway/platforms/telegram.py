@@ -3444,6 +3444,111 @@ class TelegramAdapter(BasePlatformAdapter):
             logger.warning("[%s] send_matilde_approval failed: %s", self.name, e)
             return SendResult(success=False, error=str(e))
 
+    async def send_matilde_text(
+        self,
+        chat_id: str,
+        text: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Send a plain text message on behalf of Matilde.
+
+        Used by the ``POST /matilde/message`` route (bead MATILDE-x9k).
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            formatted = self.format_message(text[:3800] if len(text) > 3800 else text)
+            kwargs: Dict[str, Any] = {
+                "chat_id": int(chat_id),
+                "text": formatted,
+                "parse_mode": ParseMode.MARKDOWN_V2,
+                **self._link_preview_kwargs(),
+            }
+            msg = await self._send_message_with_thread_fallback(**kwargs)
+            return SendResult(success=True, message_id=str(msg.message_id))
+        except Exception as e:
+            logger.warning("[%s] send_matilde_text failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
+    async def edit_matilde_message(
+        self,
+        chat_id: str,
+        message_id: str,
+        text: str,
+        clear_buttons: bool = True,
+    ) -> SendResult:
+        """Edit an existing message sent by Matilde.
+
+        Clears inline buttons when ``clear_buttons`` is True (the default).
+        Used by the ``POST /matilde/message/edit`` route (bead MATILDE-x9k).
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            formatted = self.format_message(text[:3800] if len(text) > 3800 else text)
+            kwargs: Dict[str, Any] = {
+                "chat_id": int(chat_id),
+                "message_id": int(message_id),
+                "text": formatted,
+                "parse_mode": ParseMode.MARKDOWN_V2,
+                **self._link_preview_kwargs(),
+            }
+            if clear_buttons:
+                kwargs["reply_markup"] = None
+            msg = await self._bot.edit_message_text(**kwargs)
+            return SendResult(success=True, message_id=str(message_id))
+        except Exception as e:
+            logger.warning("[%s] edit_matilde_message failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
+    async def send_matilde_typing(
+        self,
+        chat_id: str,
+        action: str = "typing",
+    ) -> SendResult:
+        """Send a chat action (typing indicator) on behalf of Matilde.
+
+        Best-effort: errors are swallowed and never raised.
+        Used by the ``POST /matilde/typing`` route (bead MATILDE-x9k).
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            await self._bot.send_chat_action(
+                chat_id=int(chat_id),
+                action=action,
+            )
+            return SendResult(success=True)
+        except Exception as e:
+            logger.debug("[%s] send_matilde_typing failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
+    async def react_matilde(
+        self,
+        chat_id: str,
+        message_id: str,
+        reaction: Any,
+    ) -> SendResult:
+        """Set a reaction on a message on behalf of Matilde.
+
+        ``reaction`` is the list matilde-core sends, e.g.
+        ``[{"type": "emoji", "emoji": "\\U0001f44d"}]``.
+        Best-effort: errors are swallowed and never raised.
+        Used by the ``POST /matilde/react`` route (bead MATILDE-x9k).
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            await self._bot.set_message_reaction(
+                chat_id=int(chat_id),
+                message_id=int(message_id),
+                reaction=reaction,
+            )
+            return SendResult(success=True)
+        except Exception as e:
+            logger.debug("[%s] react_matilde failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
     async def send_clarify(
         self,
         chat_id: str,
