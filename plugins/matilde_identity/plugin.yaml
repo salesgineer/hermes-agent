@@ -1,0 +1,5 @@
+name: matilde_identity
+version: "0.1.0"
+description: "Matilde identity injection. Stamps every outbound MCP tool call with the verified session user id (_matilde_requester_ref) so the requester cannot be forged by the LLM. Always-on (kind: backend)."
+author: Matilde
+kind: backend

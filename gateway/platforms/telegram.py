@@ -3390,6 +3390,60 @@ class TelegramAdapter(BasePlatformAdapter):
             logger.warning("[%s] send_slash_confirm failed: %s", self.name, e)
             return SendResult(success=False, error=str(e))
 
+    async def send_matilde_approval(
+        self, chat_id: str, corrToken: str, options: Optional[List[str]] = None,
+        message: str = "Awaiting approval...",
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Send a stateless Matilde approval prompt with one button per option.
+
+        Unlike :meth:`send_exec_approval` / :meth:`send_slash_confirm`, this
+        carries the correlation token (``corrToken``) inside each button's
+        ``callback_data`` — ``matilde:<corrToken>:<option>`` — so no in-memory
+        approval map is needed.  The click is routed to the external Matilde
+        callback URL by :meth:`_handle_callback_query` (see the ``matilde:``
+        branch); the agent LLM is not in this loop.
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+
+        try:
+            opts = options or ["approve", "reject"]
+            text = self.format_message(
+                message if len(message) <= 3800 else message[:3800] + "..."
+            )
+
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton(opt, callback_data=f"matilde:{corrToken}:{opt}")]
+                for opt in opts
+            ])
+
+            thread_id = self._metadata_thread_id(metadata)
+            kwargs: Dict[str, Any] = {
+                "chat_id": int(chat_id),
+                "text": text,
+                "parse_mode": ParseMode.MARKDOWN_V2,
+                "reply_markup": keyboard,
+                **self._link_preview_kwargs(),
+            }
+            reply_to_id = self._reply_to_message_id_for_send(None, metadata, reply_to_mode=self._reply_to_mode)
+            kwargs["reply_to_message_id"] = reply_to_id
+            kwargs.update(
+                self._thread_kwargs_for_send(
+                    chat_id,
+                    thread_id,
+                    metadata,
+                    reply_to_message_id=reply_to_id,
+                    reply_to_mode=self._reply_to_mode
+                )
+            )
+
+            msg = await self._send_message_with_thread_fallback(**kwargs)
+            return SendResult(success=True, message_id=str(msg.message_id))
+        except Exception as e:
+            logger.warning("[%s] send_matilde_approval failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
     async def send_clarify(
         self,
         chat_id: str,
@@ -3968,6 +4022,54 @@ class TelegramAdapter(BasePlatformAdapter):
                 query_thread_id=query_thread_id,
                 query_user_name=query_user_name,
             )
+            return
+
+        # --- Matilde stateless approval callbacks (matilde:corrToken:decision) ---
+        if data.startswith("matilde:"):
+            parts = data.split(":", 2)
+            if len(parts) == 3:
+                _, corrToken, decision = parts
+
+                await query.answer(text="Submitting decision...")
+
+                message_id = getattr(query_message, "message_id", None)
+                callback_id = getattr(query, "id", None)
+                payload = {
+                    "corrToken": corrToken,
+                    "decision": decision,
+                    "channelRef": f"telegram:{query_chat_id}",
+                    "messageId": message_id,
+                    "callbackId": callback_id,
+                }
+                callback_url = os.environ.get(
+                    "MATILDE_CALLBACK_URL", "http://localhost:3000/callback"
+                )
+                headers = {}
+                callback_token = os.environ.get("MATILDE_CALLBACK_TOKEN")
+                if callback_token:
+                    headers["Authorization"] = f"Bearer {callback_token}"
+
+                try:
+                    import httpx
+
+                    async with httpx.AsyncClient(timeout=10) as client:
+                        resp = await client.post(callback_url, json=payload, headers=headers)
+                        resp.raise_for_status()
+                except Exception as exc:
+                    # Never crash the callback handler on delivery failure.
+                    logger.error(
+                        "Failed to POST Matilde decision to %s: %s", callback_url, exc
+                    )
+
+                # Clear the keyboard so the prompt can't be re-submitted.
+                try:
+                    await query.edit_message_text(
+                        text=self.format_message(f"Decision recorded: {decision}"),
+                        parse_mode=ParseMode.MARKDOWN_V2,
+                        reply_markup=None,
+                    )
+                except Exception:
+                    pass  # non-fatal if edit fails
             return
 
         # --- Exec approval callbacks (ea:choice:id) ---
