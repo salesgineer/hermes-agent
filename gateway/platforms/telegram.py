@@ -6167,6 +6167,55 @@ class TelegramAdapter(BasePlatformAdapter):
         """
         return getattr(update, "effective_message", None) or getattr(update, "message", None)
 
+    async def _forward_to_matilde_front(self, update: Update) -> bool:
+        """Forward an inbound text update to matilde-core's front door.
+
+        When ``MATILDE_FRONT_FORWARD`` is truthy, matilde-core owns plain
+        text conversations end to end: the raw Telegram update JSON is
+        POSTed to ``{MATILDE_CORE_URL}/front/inbound`` and the message is
+        swallowed here instead of being handed to the agent pipeline.
+        matilde-core parses sender/chat/text itself and is fail-closed on
+        unknown senders, so this adapter does not need to pre-filter.
+
+        Returns True if the message was forwarded (or dropped due to
+        misconfiguration) and should not reach the agent. Returns False when
+        the flag is off, in which case the caller proceeds as before.
+
+        See bead MATILDE-c1s.
+        """
+        if os.environ.get("MATILDE_FRONT_FORWARD", "").strip().lower() not in ("1", "true"):
+            return False
+
+        core_url = os.environ.get("MATILDE_CORE_URL", "").strip().rstrip("/")
+        if not core_url:
+            logger.warning(
+                "MATILDE_FRONT_FORWARD is enabled but MATILDE_CORE_URL is unset; "
+                "dropping inbound Telegram message instead of forwarding"
+            )
+            return True
+
+        headers = {}
+        bearer = os.environ.get("MATILDE_CORE_BEARER")
+        if bearer:
+            headers["Authorization"] = f"Bearer {bearer}"
+
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.post(
+                    f"{core_url}/front/inbound", json=update.to_dict(), headers=headers
+                )
+                resp.raise_for_status()
+        except Exception as exc:
+            # Matilde owns the conversation when the flag is on — never fall
+            # back to the agent pipeline, just log and swallow the message.
+            logger.warning(
+                "Failed to forward Telegram update to %s/front/inbound: %s", core_url, exc
+            )
+
+        return True
+
     async def _handle_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming text messages.
 
@@ -6176,6 +6225,8 @@ class TelegramAdapter(BasePlatformAdapter):
         """
         msg = self._effective_update_message(update)
         if not msg or not msg.text:
+            return
+        if await self._forward_to_matilde_front(update):
             return
         if not self._should_process_message(msg):
             if self._should_observe_unmentioned_group_message(msg):
