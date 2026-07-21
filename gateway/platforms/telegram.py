@@ -10,6 +10,7 @@ Uses python-telegram-bot library for:
 import asyncio
 import dataclasses
 import inspect
+import io
 import json
 import logging
 import os
@@ -3547,6 +3548,56 @@ class TelegramAdapter(BasePlatformAdapter):
             return SendResult(success=True)
         except Exception as e:
             logger.debug("[%s] react_matilde failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
+    async def send_matilde_document(
+        self,
+        chat_id: str,
+        file: Any,
+        filename: str,
+        caption: Optional[str] = None,
+        mime_type: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Deliver a Matilde artifact as a native Telegram file attachment.
+
+        Thin wrapper over python-telegram-bot ``send_document`` that accepts the
+        artifact bytes IN MEMORY (streamed from matilde-core via the
+        ``POST /matilde/document`` multipart route) so NO temp file is written on
+        the Hermes container. ``file`` is the raw ``bytes`` (or a readable
+        stream); ``mime_type`` is accepted for signature parity but Telegram
+        infers the type from ``filename``. Used by bead MATILDE-0ig.
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            raw = file if isinstance(file, (bytes, bytearray)) else file.read()
+            stream = io.BytesIO(raw)
+            stream.name = filename
+
+            thread_id = self._metadata_thread_id(metadata)
+            reply_to_id = self._reply_to_message_id_for_send(
+                None, metadata, reply_to_mode=self._reply_to_mode
+            )
+            thread_kwargs = self._thread_kwargs_for_send(
+                chat_id,
+                thread_id,
+                metadata,
+                reply_to_message_id=reply_to_id,
+                reply_to_mode=self._reply_to_mode,
+            )
+
+            msg = await self._bot.send_document(
+                chat_id=int(chat_id),
+                document=stream,
+                filename=filename,
+                caption=caption[:1024] if caption else None,
+                reply_to_message_id=reply_to_id,
+                **thread_kwargs,
+            )
+            return SendResult(success=True, message_id=str(msg.message_id))
+        except Exception as e:
+            logger.warning("[%s] send_matilde_document failed: %s", self.name, e)
             return SendResult(success=False, error=str(e))
 
     async def send_clarify(

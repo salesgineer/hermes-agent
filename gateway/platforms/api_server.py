@@ -4482,6 +4482,103 @@ class APIServerAdapter(BasePlatformAdapter):
 
         return web.json_response({"success": getattr(result, "success", False)})
 
+    async def _handle_matilde_document(self, request: "web.Request") -> "web.Response":
+        """POST /matilde/document — deliver an artifact as a native Telegram file.
+
+        Request is ``multipart/form-data`` (NOT JSON — the other /matilde/*
+        routes are JSON, this one carries binary bytes). Parts:
+          - ``file``          the binary artifact (filename in its part header)
+          - ``channelRef``    ``telegram:<chatId>`` or bare ``chatId``
+          - ``filename``      (optional) overrides the file part's filename
+          - ``mimeType``      (optional)
+          - ``caption``       (optional)
+          - ``idempotencyKey``(optional) best-effort in-memory dedup per key
+
+        Response 200: ``{"success": true,  "messageId": "<id>"}``
+                 400  ``{"success": false, "error": "<reason>"}``  bad/missing body
+                 401  bad/missing bearer (``_check_auth``)
+                 502  ``{"success": false, "error": "<reason>"}``  no adapter / send failed
+
+        Idempotency (MATILDE-0ig, finding #7): dedup is BEST-EFFORT and
+        in-memory per process — a repeated ``idempotencyKey`` returns the cached
+        messageId WITHOUT re-sending. It does NOT survive a Hermes restart and is
+        not shared across replicas; matilde-core still derives a stable key so a
+        same-process saga retry never double-posts.
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            data = await request.post()
+        except Exception:
+            return web.json_response(
+                {"success": False, "error": "Invalid multipart body"}, status=400
+            )
+
+        file_field = data.get("file")
+        if file_field is None or not hasattr(file_field, "file"):
+            return web.json_response(
+                {"success": False, "error": "file part is required"}, status=400
+            )
+        file_bytes = file_field.file.read()
+        filename = str(data.get("filename") or getattr(file_field, "filename", "") or "").strip()
+        if not filename:
+            return web.json_response(
+                {"success": False, "error": "filename is required"}, status=400
+            )
+
+        chat_id = self._matilde_resolve_chat(data)
+        if not chat_id:
+            return web.json_response(
+                {"success": False, "error": "channelRef or chatId is required"}, status=400
+            )
+
+        mime_type = data.get("mimeType") or None
+        caption = data.get("caption") or None
+        idem_key = str(data.get("idempotencyKey") or "").strip() or None
+
+        # Best-effort in-memory idempotency: replay the cached messageId without
+        # re-sending. Lazily initialised so no __init__ change is needed.
+        idem_cache = getattr(self, "_matilde_doc_idem", None)
+        if idem_cache is None:
+            idem_cache = {}
+            self._matilde_doc_idem = idem_cache
+        if idem_key and idem_key in idem_cache:
+            return web.json_response(
+                {"success": True, "messageId": idem_cache[idem_key]}
+            )
+
+        adapter = self._resolve_live_adapter(Platform.TELEGRAM)
+        if adapter is None or not hasattr(adapter, "send_matilde_document"):
+            return web.json_response(
+                {"success": False, "error": "No live Telegram adapter in the running gateway"},
+                status=502,
+            )
+
+        try:
+            result = await adapter.send_matilde_document(
+                chat_id=str(chat_id),
+                file=file_bytes,
+                filename=filename,
+                caption=caption,
+                mime_type=mime_type,
+            )
+        except Exception as exc:
+            logger.exception("[api_server] matilde document send failed")
+            return web.json_response({"success": False, "error": str(exc)}, status=502)
+
+        if not getattr(result, "success", False):
+            return web.json_response(
+                {"success": False, "error": getattr(result, "error", None) or "send failed"},
+                status=502,
+            )
+
+        message_id = getattr(result, "message_id", None)
+        if idem_key and message_id is not None:
+            idem_cache[idem_key] = message_id
+        return web.json_response({"success": True, "messageId": message_id})
+
     async def _handle_stop_run(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs/{run_id}/stop — interrupt a running agent."""
         auth_err = self._check_auth(request)
@@ -4622,6 +4719,9 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_post("/matilde/message/edit", self._handle_matilde_message_edit)
             self._app.router.add_post("/matilde/typing", self._handle_matilde_typing)
             self._app.router.add_post("/matilde/react", self._handle_matilde_react)
+            # File delivery (bead MATILDE-0ig): artifact bytes stream in as
+            # multipart/form-data and go out via Telegram send_document.
+            self._app.router.add_post("/matilde/document", self._handle_matilde_document)
             # Store the adapter after native routes are registered. Local Hermes-Relay
             # bootstrap shims use this key as a feature-detection hook; registering
             # native routes first lets those shims no-op instead of shadowing the
