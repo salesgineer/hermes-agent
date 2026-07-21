@@ -4190,7 +4190,8 @@ class APIServerAdapter(BasePlatformAdapter):
               "channelRef": "telegram:<chatId>",   # OR "chatId": "<chatId>"
               "corrToken":  "<opaque correlation token>",   # required
               "options":    ["approve", "reject"],          # optional
-              "message":    "Awaiting approval..."          # optional
+              "message":    "Awaiting approval...",         # optional
+              "idempotencyKey": "<exec>:<step>"             # optional
             }
 
         Responses::
@@ -4199,6 +4200,13 @@ class APIServerAdapter(BasePlatformAdapter):
             400  {"success": false, "error": "<reason>"}   # bad/missing body
             401  (OpenAI-style)                            # bad/missing bearer
             502  {"success": false, "error": "<reason>"}   # no live adapter / send failed
+
+        Idempotency (MATILDE-k79): BEST-EFFORT, in-memory per process, mirroring
+        :meth:`_handle_matilde_document`. A repeated ``idempotencyKey`` returns
+        the cached messageId WITHOUT re-rendering a second visible prompt - the
+        fork-side guard for the sacred no-duplicate-prompt invariant when
+        matilde-core retries an approval send of ambiguous outcome. Does NOT
+        survive a restart and is not shared across replicas.
 
         Auth reuses the API server's ``API_SERVER_KEY`` bearer convention
         (:meth:`_check_auth`). When no key is configured the route relies on
@@ -4243,6 +4251,19 @@ class APIServerAdapter(BasePlatformAdapter):
                 status=400,
             )
         message = body.get("message", "Awaiting approval...")
+        idem_key = str(body.get("idempotencyKey") or "").strip() or None
+
+        # Best-effort in-memory idempotency: replay the cached messageId without
+        # rendering a second visible prompt. Lazily initialised so no __init__
+        # change is needed. Mirrors _handle_matilde_document.
+        idem_cache = getattr(self, "_matilde_approval_idem", None)
+        if idem_cache is None:
+            idem_cache = {}
+            self._matilde_approval_idem = idem_cache
+        if idem_key and idem_key in idem_cache:
+            return web.json_response(
+                {"success": True, "messageId": idem_cache[idem_key]}
+            )
 
         adapter = self._resolve_live_adapter(Platform.TELEGRAM)
         if adapter is None or not hasattr(adapter, "send_matilde_approval"):
@@ -4276,9 +4297,10 @@ class APIServerAdapter(BasePlatformAdapter):
                 status=502,
             )
 
-        return web.json_response(
-            {"success": True, "messageId": getattr(result, "message_id", None)}
-        )
+        message_id = getattr(result, "message_id", None)
+        if idem_key and message_id is not None:
+            idem_cache[idem_key] = message_id
+        return web.json_response({"success": True, "messageId": message_id})
 
     def _matilde_resolve_chat(self, body: dict):
         """Extract chat_id from a Matilde route request body.

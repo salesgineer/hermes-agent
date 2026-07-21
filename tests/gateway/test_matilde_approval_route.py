@@ -174,6 +174,42 @@ async def test_send_failure_is_502():
 
 
 @pytest.mark.asyncio
+async def test_idempotency_key_dedups_without_resending():
+    """MATILDE-k79: a repeated idempotencyKey returns the cached messageId and
+    the adapter is invoked exactly ONCE - no second visible approval prompt."""
+    adapter = _make_adapter()
+    tg = _mock_telegram_adapter("77")
+    adapter._resolve_live_adapter = MagicMock(return_value=tg)
+
+    app = _create_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        first = await cli.post(
+            "/matilde/approval",
+            json={
+                "channelRef": "telegram:1",
+                "corrToken": "tok-1",
+                "idempotencyKey": "exec-9:approval",
+            },
+        )
+        assert first.status == 200
+        assert (await first.json()) == {"success": True, "messageId": "77"}
+
+        second = await cli.post(
+            "/matilde/approval",
+            json={
+                "channelRef": "telegram:1",
+                "corrToken": "tok-1",
+                "idempotencyKey": "exec-9:approval",
+            },
+        )
+        assert second.status == 200
+        assert (await second.json()) == {"success": True, "messageId": "77"}
+
+    # Best-effort dedup: exactly ONE render across both posts.
+    tg.send_matilde_approval.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_auth_required_when_key_set():
     adapter = _make_adapter(api_key="secret-key")
     tg = _mock_telegram_adapter()
