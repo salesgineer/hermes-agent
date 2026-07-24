@@ -8,6 +8,7 @@ from gateway.run import GatewayRunner
 from gateway.session import SessionContext, SessionSource
 from gateway.session_context import (
     get_session_env,
+    get_task_session_env,
     set_session_vars,
     clear_session_vars,
     _VAR_MAP,
@@ -122,6 +123,25 @@ def test_get_session_env_falls_back_to_os_environ(monkeypatch):
     # must not leak through after a gateway session is cleaned up.
     clear_session_vars(tokens)
     assert get_session_env("HERMES_SESSION_PLATFORM") == ""
+
+
+def test_get_task_session_env_never_falls_back_to_process_environment(monkeypatch):
+    """Security-sensitive callers must require task-local session provenance."""
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "-1001")
+    monkeypatch.setenv("HERMES_SESSION_USER_ID", "42")
+
+    assert get_task_session_env("HERMES_SESSION_PLATFORM") == ""
+    assert get_task_session_env("HERMES_SESSION_CHAT_ID") == ""
+    assert get_task_session_env("HERMES_SESSION_USER_ID", "missing") == "missing"
+
+    tokens = set_session_vars(platform="telegram", chat_id="-1002", user_id="43")
+    try:
+        assert get_task_session_env("HERMES_SESSION_PLATFORM") == "telegram"
+        assert get_task_session_env("HERMES_SESSION_CHAT_ID") == "-1002"
+        assert get_task_session_env("HERMES_SESSION_USER_ID") == "43"
+    finally:
+        clear_session_vars(tokens)
 
 
 def test_get_session_env_default_when_nothing_set(monkeypatch):

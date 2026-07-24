@@ -325,6 +325,18 @@ def _resolve_runtime_from_pool_entry(
     if provider == "openai-codex":
         api_mode = "codex_responses"
         base_url = base_url or DEFAULT_CODEX_BASE_URL
+        # A pooled Codex OAuth entry normally carries the direct ChatGPT
+        # endpoint. Allow a matching persisted Codex config to replace only
+        # that default, so bridge deployments are respected without
+        # overriding a pool entry that deliberately targets another endpoint.
+        cfg_provider = str(model_cfg.get("provider") or "").strip().lower()
+        cfg_base_url = str(model_cfg.get("base_url") or "").strip().rstrip("/")
+        if (
+            cfg_provider == provider
+            and cfg_base_url
+            and base_url.rstrip("/") == DEFAULT_CODEX_BASE_URL.rstrip("/")
+        ):
+            base_url = cfg_base_url
     elif provider == "xai-oauth":
         api_mode = "codex_responses"
         base_url = base_url or DEFAULT_XAI_OAUTH_BASE_URL

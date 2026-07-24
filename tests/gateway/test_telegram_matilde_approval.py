@@ -7,6 +7,7 @@ the ``matilde:`` branch of ``_handle_callback_query`` (HTTP round-trip to the
 external Matilde callback URL — the agent LLM is not in this loop).
 """
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -51,6 +52,7 @@ _ensure_telegram_mock()
 
 from gateway.platforms.telegram import TelegramAdapter
 from gateway.config import PlatformConfig
+from gateway.matilde_callback import submit_matilde_callback
 
 
 def _make_adapter(extra=None):
@@ -75,7 +77,7 @@ class _FakeMarkup:
         self.inline_keyboard = inline_keyboard
 
 
-def _make_async_client_mock():
+def _make_async_client_mock(*, status_code=200, body=None):
     """Return (AsyncClientFactory, post_mock) for patching ``httpx.AsyncClient``.
 
     The seam uses ``async with httpx.AsyncClient(timeout=10) as client:`` then
@@ -84,7 +86,8 @@ def _make_async_client_mock():
     """
     post_mock = AsyncMock()
     response = MagicMock()
-    response.raise_for_status = MagicMock()
+    response.status_code = status_code
+    response.json.return_value = body or {"ok": True, "outcome": "signalled"}
     post_mock.return_value = response
 
     client = MagicMock()
@@ -113,6 +116,42 @@ def _make_callback_query(data, chat_id=12345, message_id=777, callback_id="cb-1"
     update.callback_query = query
     context = MagicMock()
     return update, context, query
+
+
+class _Response:
+    def __init__(self, status_code=200, body=None, json_error=None):
+        self.status_code = status_code
+        self._body = body
+        self._json_error = json_error
+
+    def json(self):
+        if self._json_error is not None:
+            raise self._json_error
+        return self._body
+
+
+class _SequenceClient:
+    def __init__(self, responses, requests):
+        self._responses = iter(responses)
+        self._requests = requests
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def post(self, url, *, content, headers):
+        self._requests.append((url, headers, content))
+        response = next(self._responses)
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+
+def _sequence_client_factory(responses, requests):
+    response_iterator = iter(responses)
+    return lambda **_kwargs: _SequenceClient(response_iterator, requests)
 
 
 # ===========================================================================
@@ -192,18 +231,102 @@ class TestMatildeCallback:
         post_mock.assert_called_once()
         call_args = post_mock.call_args
         assert call_args[0][0] == "http://matilde.test/callback"
-        payload = call_args[1]["json"]
+        assert call_args[1]["headers"]["Content-Type"] == "application/json"
+        payload = json.loads(call_args[1]["content"])
         assert payload == {
             "corrToken": "corr-9",
             "decision": "approve",
             "channelRef": "telegram:12345",
             "messageId": 777,
             "callbackId": "cb-1",
+            "senderRef": "12345",
         }
         # No bearer header when token unset.
         assert "Authorization" not in call_args[1]["headers"]
         # Acked the click.
         query.answer.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_missing_authenticated_sender_fails_closed(self):
+        adapter = _make_adapter()
+        update, context, query = _make_callback_query("matilde:corr-9:approve")
+        query.from_user = None
+        factory, post_mock = _make_async_client_mock()
+
+        with patch.dict(
+            os.environ, {"MATILDE_CALLBACK_URL": "http://matilde.test/callback"}, clear=False
+        ):
+            with patch("httpx.AsyncClient", factory):
+                await adapter._handle_callback_query(update, context)
+
+        post_mock.assert_not_called()
+        query.edit_message_text.assert_not_called()
+        query.answer.assert_awaited_once_with(
+            text="This action could not be verified."
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sender_id", [0, -1, "", "not-a-telegram-id", True])
+    async def test_invalid_authenticated_sender_fails_closed(self, sender_id):
+        adapter = _make_adapter()
+        update, context, query = _make_callback_query("matilde:corr-9:approve")
+        query.from_user.id = sender_id
+        factory, post_mock = _make_async_client_mock()
+
+        with patch.dict(
+            os.environ, {"MATILDE_CALLBACK_URL": "http://matilde.test/callback"}, clear=False
+        ):
+            with patch("httpx.AsyncClient", factory):
+                await adapter._handle_callback_query(update, context)
+
+        post_mock.assert_not_called()
+        query.edit_message_text.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("sender_id", "should_post"),
+        [
+            (1, True),
+            (9_223_372_036_854_775_807, True),
+            ("9223372036854775807", True),
+            (9_223_372_036_854_775_808, False),
+            ("9223372036854775808", False),
+            ("00123", False),
+            (True, False),
+            (0, False),
+            (-1, False),
+            ("", False),
+            (" 123", False),
+            ("123 ", False),
+            ("+123", False),
+            ("12.3", False),
+            (123.0, False),
+            ("not-a-telegram-id", False),
+        ],
+    )
+    async def test_sender_boundaries_fail_closed_before_http(
+        self, sender_id, should_post
+    ):
+        adapter = _make_adapter()
+        update, context, query = _make_callback_query("matilde:corr-9:approve")
+        query.from_user.id = sender_id
+        factory, post_mock = _make_async_client_mock()
+
+        with patch.dict(
+            os.environ, {"MATILDE_CALLBACK_URL": "http://matilde.test/callback"}, clear=False
+        ):
+            with patch("httpx.AsyncClient", factory):
+                await adapter._handle_callback_query(update, context)
+
+        if not should_post:
+            post_mock.assert_not_called()
+            query.edit_message_text.assert_not_called()
+            return
+
+        post_mock.assert_called_once()
+        payload = json.loads(post_mock.call_args[1]["content"])
+        assert payload["senderRef"] == str(sender_id)
+        query.edit_message_text.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_bearer_header_when_token_set(self):
@@ -226,11 +349,12 @@ class TestMatildeCallback:
         assert headers["Authorization"] == "Bearer s3cret"
 
     @pytest.mark.asyncio
-    async def test_clears_keyboard(self):
+    @pytest.mark.parametrize("outcome", ["signalled", "already_resolved"])
+    async def test_clears_keyboard_only_for_resolving_outcomes(self, outcome):
         adapter = _make_adapter()
         update, context, query = _make_callback_query("matilde:corr-9:approve")
 
-        factory, _ = _make_async_client_mock()
+        factory, _ = _make_async_client_mock(body={"ok": True, "outcome": outcome})
         with patch.dict(
             os.environ, {"MATILDE_CALLBACK_URL": "http://matilde.test/callback"}, clear=False
         ):
@@ -241,21 +365,140 @@ class TestMatildeCallback:
         assert query.edit_message_text.call_args[1]["reply_markup"] is None
 
     @pytest.mark.asyncio
-    async def test_http_error_does_not_crash(self):
+    @pytest.mark.parametrize(
+        "outcome",
+        ["wrong_sender", "wrong_channel", "stale_round", "expired"],
+    )
+    async def test_handled_terminal_outcome_retains_keyboard(self, outcome):
+        adapter = _make_adapter()
+        update, context, query = _make_callback_query("matilde:corr-9:approve")
+        factory, post_mock = _make_async_client_mock(
+            body={"ok": True, "outcome": outcome}
+        )
+
+        with patch.dict(
+            os.environ, {"MATILDE_CALLBACK_URL": "http://matilde.test/callback"}, clear=False
+        ):
+            with patch("httpx.AsyncClient", factory):
+                await adapter._handle_callback_query(update, context)
+
+        post_mock.assert_called_once()
+        query.answer.assert_called_once()
+        query.edit_message_text.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_failed_callback_retains_keyboard_and_schedules_retry(self):
         adapter = _make_adapter()
         update, context, query = _make_callback_query("matilde:corr-9:approve")
 
         factory, post_mock = _make_async_client_mock()
         post_mock.side_effect = RuntimeError("connection refused")
 
+        scheduled = []
         with patch.dict(
             os.environ, {"MATILDE_CALLBACK_URL": "http://matilde.test/callback"}, clear=False
         ):
-            with patch("httpx.AsyncClient", factory):
+            with patch("httpx.AsyncClient", factory), \
+                    patch("gateway.matilde_callback._default_schedule_retry", \
+                          lambda delay, retry: scheduled.append((delay, retry))):
                 # Must not raise.
                 await adapter._handle_callback_query(update, context)
 
-        # Still acked and still cleared the keyboard despite the failure.
         query.answer.assert_called_once()
-        query.edit_message_text.assert_called_once()
-        assert query.edit_message_text.call_args[1]["reply_markup"] is None
+        query.edit_message_text.assert_not_called()
+        assert len(scheduled) == 1
+        assert scheduled[0][0] >= 31
+
+    @pytest.mark.asyncio
+    async def test_retry_reuses_identical_body_after_claim_lease(self):
+        requests = []
+        responses = [
+            _Response(status_code=503, body={"error": "retry later"}),
+            _Response(status_code=200, body={"ok": True, "outcome": "signalled"}),
+        ]
+        scheduled = []
+        events = []
+        clear_keyboard = AsyncMock()
+
+        result = await submit_matilde_callback(
+            callback_url="http://matilde.test/callback",
+            callback_token="bearer-value-must-not-be-logged",
+            corr_token="corr-secret-must-not-be-logged",
+            decision="approve",
+            chat_id=12345,
+            message_id=777,
+            callback_id="cb-1",
+            sender_id=882646441,
+            client_factory=_sequence_client_factory(responses, requests),
+            schedule_retry=lambda delay, retry: scheduled.append((delay, retry)),
+            emit_event=lambda name, fields: events.append((name, fields)),
+            on_retry_resolved=clear_keyboard,
+        )
+
+        assert result.retry_scheduled is True
+        assert result.outcome is None
+        assert scheduled and scheduled[0][0] >= 31
+        assert len(requests) == 1
+        await scheduled[0][1]()
+
+        assert len(requests) == 2
+        assert requests[0] == requests[1]
+        assert requests[0][0] == "http://matilde.test/callback"
+        assert requests[0][1] == {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer bearer-value-must-not-be-logged",
+        }
+        assert json.loads(requests[0][2]) == {
+            "callbackId": "cb-1",
+            "channelRef": "telegram:12345",
+            "corrToken": "corr-secret-must-not-be-logged",
+            "decision": "approve",
+            "messageId": 777,
+            "senderRef": "882646441",
+        }
+        clear_keyboard.assert_awaited_once_with("signalled")
+        assert [event[0] for event in events] == [
+            "callback.retry_scheduled",
+            "callback.retry_succeeded",
+        ]
+        assert "bearer-value-must-not-be-logged" not in str(events)
+        assert "corr-secret-must-not-be-logged" not in str(events)
+        assert "Authorization" not in str(events)
+
+    @pytest.mark.asyncio
+    async def test_retry_exhaustion_retains_keyboard_and_emits_sanitized_event(self):
+        requests = []
+        scheduled = []
+        events = []
+        clear_keyboard = AsyncMock()
+
+        result = await submit_matilde_callback(
+            callback_url="http://matilde.test/callback",
+            callback_token="top-secret",
+            corr_token="corr-secret",
+            decision="approve",
+            chat_id=12345,
+            message_id=777,
+            callback_id="cb-1",
+            sender_id=882646441,
+            client_factory=_sequence_client_factory(
+                [RuntimeError("connection refused"), _Response(status_code=500)],
+                requests,
+            ),
+            schedule_retry=lambda delay, retry: scheduled.append((delay, retry)),
+            emit_event=lambda name, fields: events.append((name, fields)),
+            on_retry_resolved=clear_keyboard,
+        )
+
+        assert result.retry_scheduled is True
+        assert len(scheduled) == 1
+        await scheduled[0][1]()
+
+        assert len(requests) == 2
+        clear_keyboard.assert_not_awaited()
+        assert [event[0] for event in events] == [
+            "callback.retry_scheduled",
+            "callback.retry_exhausted",
+        ]
+        assert "top-secret" not in str(events)
+        assert "corr-secret" not in str(events)

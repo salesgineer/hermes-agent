@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from hermes_cli import runtime_provider as rp
@@ -25,6 +27,120 @@ def test_resolve_runtime_provider_uses_credential_pool(monkeypatch):
     assert resolved["api_key"] == "pool-token"
     assert resolved["credential_pool"] is not None
     assert resolved["source"] == "manual"
+
+
+def test_resolve_runtime_provider_codex_pool_uses_matching_config_bridge_url(monkeypatch):
+    class _Pool:
+        def has_credentials(self):
+            return True
+
+        def select(self):
+            return SimpleNamespace(
+                access_token="pool-token",
+                source="oauth",
+                base_url="https://chatgpt.com/backend-api/codex",
+            )
+
+    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "openai-codex")
+    monkeypatch.setattr(
+        rp,
+        "_get_model_config",
+        lambda: {
+            "provider": "openai-codex",
+            "base_url": "http://chatgpt-bridge:8899/backend-api/codex",
+        },
+    )
+    monkeypatch.setattr(rp, "load_pool", lambda provider: _Pool())
+
+    resolved = rp.resolve_runtime_provider(requested="openai-codex")
+
+    assert resolved["base_url"] == "http://chatgpt-bridge:8899/backend-api/codex"
+
+
+def test_resolve_runtime_provider_codex_pool_keeps_direct_url_without_config_override(monkeypatch):
+    entry = SimpleNamespace(
+        access_token="pool-token",
+        source="oauth",
+        base_url="https://chatgpt.com/backend-api/codex",
+    )
+    pool = SimpleNamespace(has_credentials=lambda: True, select=lambda: entry)
+    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "openai-codex")
+    monkeypatch.setattr(rp, "_get_model_config", lambda: {"provider": "openai-codex"})
+    monkeypatch.setattr(rp, "load_pool", lambda provider: pool)
+
+    resolved = rp.resolve_runtime_provider(requested="openai-codex")
+
+    assert resolved["base_url"] == "https://chatgpt.com/backend-api/codex"
+
+
+def test_resolve_runtime_provider_codex_pool_explicit_runtime_url_wins_config(monkeypatch):
+    entry = SimpleNamespace(
+        access_token="pool-token",
+        source="oauth",
+        base_url="https://chatgpt.com/backend-api/codex",
+        runtime_base_url="https://runtime.example.test/backend-api/codex",
+    )
+    pool = SimpleNamespace(has_credentials=lambda: True, select=lambda: entry)
+    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "openai-codex")
+    monkeypatch.setattr(
+        rp,
+        "_get_model_config",
+        lambda: {
+            "provider": "openai-codex",
+            "base_url": "http://chatgpt-bridge:8899/backend-api/codex",
+        },
+    )
+    monkeypatch.setattr(rp, "load_pool", lambda provider: pool)
+
+    resolved = rp.resolve_runtime_provider(requested="openai-codex")
+
+    assert resolved["base_url"] == "https://runtime.example.test/backend-api/codex"
+
+
+def test_resolve_runtime_provider_codex_pool_custom_url_wins_config(monkeypatch):
+    entry = SimpleNamespace(
+        access_token="pool-token",
+        source="oauth",
+        base_url="https://custom.example.test/backend-api/codex",
+    )
+    pool = SimpleNamespace(has_credentials=lambda: True, select=lambda: entry)
+    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "openai-codex")
+    monkeypatch.setattr(
+        rp,
+        "_get_model_config",
+        lambda: {
+            "provider": "openai-codex",
+            "base_url": "http://chatgpt-bridge:8899/backend-api/codex",
+        },
+    )
+    monkeypatch.setattr(rp, "load_pool", lambda provider: pool)
+
+    resolved = rp.resolve_runtime_provider(requested="openai-codex")
+
+    assert resolved["base_url"] == "https://custom.example.test/backend-api/codex"
+
+
+def test_resolve_runtime_provider_codex_pool_ignores_different_config_provider(monkeypatch):
+    entry = SimpleNamespace(
+        access_token="pool-token",
+        source="oauth",
+        base_url="https://chatgpt.com/backend-api/codex",
+    )
+    pool = SimpleNamespace(has_credentials=lambda: True, select=lambda: entry)
+    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "openai-codex")
+    monkeypatch.setattr(
+        rp,
+        "_get_model_config",
+        lambda: {
+            "provider": "openrouter",
+            "base_url": "http://chatgpt-bridge:8899/backend-api/codex",
+        },
+    )
+    monkeypatch.setattr(rp, "load_pool", lambda provider: pool)
+
+    resolved = rp.resolve_runtime_provider(requested="openai-codex")
+
+    assert resolved["base_url"] == "https://chatgpt.com/backend-api/codex"
 
 
 def test_resolve_runtime_provider_anthropic_pool_respects_config_base_url(monkeypatch):
