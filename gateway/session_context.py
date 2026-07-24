@@ -252,3 +252,18 @@ def async_delivery_supported() -> bool:
     if value is _UNSET:
         return True
     return bool(value)
+
+
+def get_task_session_env(name: str, default: str = "") -> str:
+    """Read a session ContextVar without consulting process environment.
+
+    Use this accessor at security boundaries where legacy CLI/cron environment
+    compatibility must not mint authenticated task provenance. A ContextVar
+    that is unset in the current task is indistinguishable from absent context
+    and returns *default*.
+    """
+    var = _VAR_MAP.get(name)
+    if var is None:
+        return default
+    value = var.get()
+    return default if value is _UNSET else value

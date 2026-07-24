@@ -1,0 +1,5 @@
+name: matilde_identity
+version: "0.1.0"
+description: "Matilde identity injection. Stamps every outbound MCP tool call with a versioned verified Telegram request context so the model cannot forge routing or requester identity. Always-on (kind: backend)."
+author: Matilde
+kind: backend

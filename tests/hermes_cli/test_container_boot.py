@@ -175,6 +175,32 @@ def test_startup_failed_does_not_autostart(tmp_path: Path) -> None:
     assert (scandir / "gateway-broken" / "down").exists()
 
 
+def test_draining_state_without_desired_state_autostarts(tmp_path: Path) -> None:
+    """A gateway can only reach ``gateway_state=draining`` by having been
+    running immediately beforehand (SIGTERM received while active agents
+    were still finishing up). If the container is killed before the
+    graceful-shutdown handler persists its terminal state — common when
+    draining outlasts the orchestrator's stop grace period — the last
+    thing on disk is the mid-shutdown "draining" marker, with no
+    ``desired_state`` ever recorded (e.g. the profile was autostarted by
+    a prior reconcile pass, never through an explicit ``hermes gateway
+    start``). Reconciliation must still treat that as run-intent so
+    `docker/compose restart` brings the gateway back up without a manual
+    state-file edit (MATILDE-8ss).
+    """
+    scandir = tmp_path / "run-service"; scandir.mkdir()
+    _make_profile(tmp_path, "coder", state="draining")
+
+    actions = reconcile_profile_gateways(
+        hermes_home=tmp_path, scandir=scandir, dry_run=False,
+    )
+
+    assert _named_actions(actions) == [ReconcileAction(
+        profile="coder", prior_state="draining", action="started",
+    )]
+    assert not (scandir / "gateway-coder" / "down").exists()
+
+
 def test_desired_state_running_autostarts_even_if_runtime_failed(tmp_path: Path) -> None:
     """Persisted operator intent wins over transient runtime failures."""
     scandir = tmp_path / "run-service"; scandir.mkdir()

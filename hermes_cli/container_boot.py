@@ -28,15 +28,26 @@ from typing import Literal, Sequence
 
 log = logging.getLogger(__name__)
 
-# Only this desired state triggers automatic restart. Everything else
+# These desired states trigger automatic restart. Everything else
 # (startup_failed, starting, stopped, missing) registers the slot in
 # the down state and waits for explicit user action — this avoids the
 # crash-loop where a broken gateway keeps being restarted across
 # `docker restart` cycles. Older installs only have gateway_state;
 # newer lifecycle commands persist desired_state separately so a transient
-# runtime state (draining/startup_failed) does not erase the operator's
-# durable start/stop intent across pod/container recreation.
-_AUTOSTART_STATES = frozenset({"running"})
+# runtime state (startup_failed) does not erase the operator's durable
+# start/stop intent across pod/container recreation.
+#
+# "draining" is included because a gateway can only reach that runtime
+# state by having been running immediately beforehand (SIGTERM received
+# while active agents were still finishing up). If the graceful-shutdown
+# handler never gets to persist its terminal state — e.g. the container
+# is SIGKILLed after the orchestrator's stop grace period elapses while
+# agents are still draining — "draining" is the last thing on disk, with
+# no desired_state ever recorded for profiles that were autostarted by a
+# prior reconcile pass rather than an explicit `hermes gateway start`.
+# Treating it as run-intent avoids a permanently-stuck gateway that would
+# otherwise require a manual gateway_state.json edit (MATILDE-8ss).
+_AUTOSTART_STATES = frozenset({"running", "draining"})
 
 # Stale runtime files we sweep before recreating service slots. These
 # all hold container-namespaced state (PIDs, process tables) that's

@@ -10,6 +10,7 @@ Uses python-telegram-bot library for:
 import asyncio
 import dataclasses
 import inspect
+import io
 import json
 import logging
 import os
@@ -65,6 +66,7 @@ from pathlib import Path as _Path
 sys.path.insert(0, str(_Path(__file__).resolve().parents[3]))
 
 from gateway.config import Platform, PlatformConfig
+from gateway.matilde_callback import has_authenticated_sender, submit_matilde_callback
 from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
@@ -322,6 +324,10 @@ class TelegramAdapter(BasePlatformAdapter):
     _TEXT_BATCH_FAST_DELAY_S = 0.18
     _TEXT_BATCH_SHORT_LEN = 1024
     _TEXT_BATCH_SHORT_DELAY_S = 0.24
+    _BUILTIN_CALLBACK_PREFIXES = (
+        "mp:", "mpg:", "mm:", "mc:", "mb", "mx", "mg:",
+        "gt:", "matilde:", "ea:", "sc:", "cl:", "update_prompt:",
+    )
 
     @staticmethod
     def _env_float_clamped(
@@ -484,6 +490,191 @@ class TelegramAdapter(BasePlatformAdapter):
         # Tracks status bubbles owned by this adapter so subsequent calls with the
         # same key edit the same message instead of appending new ones (#30045).
         self._status_message_ids: Dict[tuple, str] = {}
+        # Trusted user plugins may register a namespaced callback-data prefix.
+        # This replaces one-off edits to the hardcoded callback chain while
+        # preserving the built-in namespaces above.
+        self._callback_prefix_handlers: Dict[str, Any] = {}
+        # Trusted user plugins may declare control tokens that must never be
+        # merged into a text batch (see register_text_batch_boundary).  Empty
+        # by default, so every profile that registers nothing keeps the plain
+        # timing-based aggregation.
+        self._text_batch_boundary_tokens: Dict[str, tuple] = {}
+        self._pending_text_boundary_tasks: Set[asyncio.Task] = set()
+
+    def register_callback_prefix(self, prefix: str, handler: Any) -> None:
+        """Register one trusted plugin handler for a callback-data prefix.
+
+        Prefixes must be short, printable namespaces ending in ``:``.  Exact,
+        overlapping, and built-in collisions are rejected so dispatch remains
+        deterministic.  Re-registering the same handler is idempotent.
+        """
+        if (
+            not isinstance(prefix, str)
+            or not prefix.endswith(":")
+            or not 2 <= len(prefix) <= 24
+            or not prefix.isascii()
+            or not prefix.isprintable()
+        ):
+            raise ValueError(
+                "callback prefix must be 2-24 printable ASCII characters "
+                "ending in ':'"
+            )
+        if not callable(handler):
+            raise TypeError("callback prefix handler must be callable")
+        for reserved in self._BUILTIN_CALLBACK_PREFIXES:
+            if prefix.startswith(reserved) or reserved.startswith(prefix):
+                raise ValueError(
+                    f"callback prefix {prefix!r} collides with built-in "
+                    f"namespace {reserved!r}"
+                )
+        if getattr(self, "_callback_prefix_handlers", None) is None:
+            self._callback_prefix_handlers = {}
+        for existing, existing_handler in self._callback_prefix_handlers.items():
+            if existing == prefix and existing_handler is handler:
+                return
+            if prefix.startswith(existing) or existing.startswith(prefix):
+                raise ValueError(
+                    f"callback prefix {prefix!r} overlaps registered "
+                    f"namespace {existing!r}"
+                )
+        self._callback_prefix_handlers[prefix] = handler
+
+    async def _dispatch_registered_callback(
+            self, data: str, *, update: Any, context: Any, query: Any) -> bool:
+        """Dispatch a plugin callback and return whether a prefix matched."""
+        # Read defensively: this runs at the head of the built-in callback
+        # chain, so an adapter constructed without __init__ (a convention in
+        # the gateway test-suite) must still reach the built-in namespaces.
+        handlers = getattr(self, "_callback_prefix_handlers", None) or {}
+        for prefix, handler in handlers.items():
+            if not data.startswith(prefix):
+                continue
+            try:
+                result = handler(
+                    data=data,
+                    query=query,
+                    update=update,
+                    context=context,
+                    adapter=self,
+                )
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as exc:
+                logger.error(
+                    "[%s] Registered callback handler failed for prefix %s: %s",
+                    self.name,
+                    prefix,
+                    type(exc).__name__,
+                    exc_info=True,
+                )
+                try:
+                    await query.answer(text="This action could not be completed.")
+                except Exception:
+                    pass
+            return True
+        return False
+
+    @staticmethod
+    def _validate_boundary_tokens(tokens: Any, kind: str) -> frozenset:
+        """Normalise one token collection for register_text_batch_boundary."""
+        if isinstance(tokens, (str, bytes)):
+            raise TypeError(f"{kind} must be a collection of strings, not a string")
+        try:
+            candidates = tuple(tokens)
+        except TypeError:
+            raise TypeError(f"{kind} must be an iterable of strings")
+        for token in candidates:
+            if not isinstance(token, str):
+                raise TypeError(f"{kind} entries must be strings")
+            if (
+                not token
+                or len(token) > 64
+                or not token.isprintable()
+                or token.split() != [token]
+            ):
+                raise ValueError(
+                    f"{kind} entries must be 1-64 printable characters "
+                    "without whitespace"
+                )
+        return frozenset(candidates)
+
+    def register_text_batch_boundary(
+        self,
+        name: str,
+        *,
+        exact_tokens: Any = (),
+        leading_tokens: Any = (),
+    ) -> None:
+        """Register control tokens that must never be merged into a text batch.
+
+        Ingress batching reassembles Telegram's client-side splits, but a
+        control token carries meaning only when it reaches the dispatcher
+        intact.  Arrival timing reflects the transport (a slow uplink can make
+        separately sent messages arrive as one burst), so registered tokens are
+        treated as hard boundaries instead: the pending batch is flushed first,
+        then the token dispatches as its own MessageEvent.
+
+        Two shapes are supported so a profile's matching cannot drift from its
+        own classifier:
+        - ``exact_tokens``: match by exact equality (e.g. a bare ``STOP``)
+        - ``leading_tokens``: match the first whitespace-delimited token
+          (e.g. ``/queue payload``)
+
+        ``name`` namespaces one profile's vocabulary.  Re-registering the same
+        token sets under the same name is idempotent; a conflicting set is
+        rejected so boundaries stay deterministic.  With nothing registered the
+        adapter batches exactly as it did before this seam existed.
+        """
+        if not isinstance(name, str):
+            raise TypeError("text batch boundary name must be a string")
+        if (
+            not name
+            or len(name) > 64
+            or not name.isprintable()
+            or name.strip() != name
+        ):
+            raise ValueError(
+                "text batch boundary name must be 1-64 printable characters "
+                "without surrounding whitespace"
+            )
+        exact = self._validate_boundary_tokens(exact_tokens, "exact_tokens")
+        leading = self._validate_boundary_tokens(leading_tokens, "leading_tokens")
+        if not exact and not leading:
+            raise ValueError(
+                "text batch boundary registration needs at least one token"
+            )
+        if getattr(self, "_text_batch_boundary_tokens", None) is None:
+            self._text_batch_boundary_tokens = {}
+        existing = self._text_batch_boundary_tokens.get(name)
+        if existing is not None:
+            if existing == (exact, leading):
+                return
+            raise ValueError(
+                f"text batch boundary {name!r} is already registered with a "
+                "different token set"
+            )
+        self._text_batch_boundary_tokens[name] = (exact, leading)
+
+    def _is_text_batch_boundary(self, text: Any) -> bool:
+        """Whether this text is a registered control token (a hard boundary)."""
+        # Read defensively: this runs on the text ingress hot path, and an
+        # adapter constructed without __init__ (a convention in the gateway
+        # test-suite) must still batch normally.
+        registry = getattr(self, "_text_batch_boundary_tokens", None)
+        if not registry or not isinstance(text, str) or not text:
+            return False
+        for exact, leading in registry.values():
+            if text in exact:
+                return True
+            for token in leading:
+                # Mirror a leading-token classifier: the command alone, or the
+                # command followed by whitespace.  No stripping, so matching
+                # cannot drift from a classifier that compares raw text.
+                if text == token or (
+                    text.startswith(token) and text[len(token)].isspace()
+                ):
+                    return True
+        return False
 
     def _notification_kwargs(
         self, metadata: Optional[Dict[str, Any]]
@@ -3757,6 +3948,215 @@ class TelegramAdapter(BasePlatformAdapter):
             logger.warning("[%s] send_slash_confirm failed: %s", self.name, e)
             return SendResult(success=False, error=str(e))
 
+    async def send_matilde_approval(
+        self, chat_id: str, corrToken: str, options: Optional[List[str]] = None,
+        message: str = "Awaiting approval...",
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Send a stateless Matilde approval prompt with one button per option.
+
+        Unlike :meth:`send_exec_approval` / :meth:`send_slash_confirm`, this
+        carries the correlation token (``corrToken``) inside each button's
+        ``callback_data`` — ``matilde:<corrToken>:<option>`` — so no in-memory
+        approval map is needed.  The click is routed to the external Matilde
+        callback URL by :meth:`_handle_callback_query` (see the ``matilde:``
+        branch); the agent LLM is not in this loop.
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+
+        try:
+            opts = options or ["approve", "reject"]
+            text = self.format_message(
+                message if len(message) <= 3800 else message[:3800] + "..."
+            )
+
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton(opt, callback_data=f"matilde:{corrToken}:{opt}")]
+                for opt in opts
+            ])
+
+            thread_id = self._metadata_thread_id(metadata)
+            kwargs: Dict[str, Any] = {
+                "chat_id": int(chat_id),
+                "text": text,
+                "parse_mode": ParseMode.MARKDOWN_V2,
+                "reply_markup": keyboard,
+                **self._link_preview_kwargs(),
+            }
+            reply_to_id = self._reply_to_message_id_for_send(None, metadata, reply_to_mode=self._reply_to_mode)
+            kwargs["reply_to_message_id"] = reply_to_id
+            kwargs.update(
+                self._thread_kwargs_for_send(
+                    chat_id,
+                    thread_id,
+                    metadata,
+                    reply_to_message_id=reply_to_id,
+                    reply_to_mode=self._reply_to_mode
+                )
+            )
+
+            msg = await self._send_message_with_thread_fallback(**kwargs)
+            return SendResult(success=True, message_id=str(msg.message_id))
+        except Exception as e:
+            logger.warning("[%s] send_matilde_approval failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
+    async def send_matilde_text(
+        self,
+        chat_id: str,
+        text: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Send a plain text message on behalf of Matilde.
+
+        Used by the ``POST /matilde/message`` route (bead MATILDE-x9k).
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            formatted = self.format_message(text[:3800] if len(text) > 3800 else text)
+            kwargs: Dict[str, Any] = {
+                "chat_id": int(chat_id),
+                "text": formatted,
+                "parse_mode": ParseMode.MARKDOWN_V2,
+                **self._link_preview_kwargs(),
+            }
+            msg = await self._send_message_with_thread_fallback(**kwargs)
+            return SendResult(success=True, message_id=str(msg.message_id))
+        except Exception as e:
+            logger.warning("[%s] send_matilde_text failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
+    async def edit_matilde_message(
+        self,
+        chat_id: str,
+        message_id: str,
+        text: str,
+        clear_buttons: bool = True,
+    ) -> SendResult:
+        """Edit an existing message sent by Matilde.
+
+        Clears inline buttons when ``clear_buttons`` is True (the default).
+        Used by the ``POST /matilde/message/edit`` route (bead MATILDE-x9k).
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            formatted = self.format_message(text[:3800] if len(text) > 3800 else text)
+            kwargs: Dict[str, Any] = {
+                "chat_id": int(chat_id),
+                "message_id": int(message_id),
+                "text": formatted,
+                "parse_mode": ParseMode.MARKDOWN_V2,
+                **self._link_preview_kwargs(),
+            }
+            if clear_buttons:
+                kwargs["reply_markup"] = None
+            msg = await self._bot.edit_message_text(**kwargs)
+            return SendResult(success=True, message_id=str(message_id))
+        except Exception as e:
+            logger.warning("[%s] edit_matilde_message failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
+    async def send_matilde_typing(
+        self,
+        chat_id: str,
+        action: str = "typing",
+    ) -> SendResult:
+        """Send a chat action (typing indicator) on behalf of Matilde.
+
+        Best-effort: errors are swallowed and never raised.
+        Used by the ``POST /matilde/typing`` route (bead MATILDE-x9k).
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            await self._bot.send_chat_action(
+                chat_id=int(chat_id),
+                action=action,
+            )
+            return SendResult(success=True)
+        except Exception as e:
+            logger.debug("[%s] send_matilde_typing failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
+    async def react_matilde(
+        self,
+        chat_id: str,
+        message_id: str,
+        reaction: Any,
+    ) -> SendResult:
+        """Set a reaction on a message on behalf of Matilde.
+
+        ``reaction`` is the list matilde-core sends, e.g.
+        ``[{"type": "emoji", "emoji": "\\U0001f44d"}]``.
+        Best-effort: errors are swallowed and never raised.
+        Used by the ``POST /matilde/react`` route (bead MATILDE-x9k).
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            await self._bot.set_message_reaction(
+                chat_id=int(chat_id),
+                message_id=int(message_id),
+                reaction=reaction,
+            )
+            return SendResult(success=True)
+        except Exception as e:
+            logger.debug("[%s] react_matilde failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
+    async def send_matilde_document(
+        self,
+        chat_id: str,
+        file: Any,
+        filename: str,
+        caption: Optional[str] = None,
+        mime_type: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Deliver a Matilde artifact as a native Telegram file attachment.
+
+        Thin wrapper over python-telegram-bot ``send_document`` that accepts the
+        artifact bytes IN MEMORY (streamed from matilde-core via the
+        ``POST /matilde/document`` multipart route) so NO temp file is written on
+        the Hermes container. ``file`` is the raw ``bytes`` (or a readable
+        stream); ``mime_type`` is accepted for signature parity but Telegram
+        infers the type from ``filename``. Used by bead MATILDE-0ig.
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            raw = file if isinstance(file, (bytes, bytearray)) else file.read()
+            stream = io.BytesIO(raw)
+            stream.name = filename
+
+            thread_id = self._metadata_thread_id(metadata)
+            reply_to_id = self._reply_to_message_id_for_send(
+                None, metadata, reply_to_mode=self._reply_to_mode
+            )
+            thread_kwargs = self._thread_kwargs_for_send(
+                chat_id,
+                thread_id,
+                metadata,
+                reply_to_message_id=reply_to_id,
+                reply_to_mode=self._reply_to_mode,
+            )
+
+            msg = await self._bot.send_document(
+                chat_id=int(chat_id),
+                document=stream,
+                filename=filename,
+                caption=caption[:1024] if caption else None,
+                reply_to_message_id=reply_to_id,
+                **thread_kwargs,
+            )
+            return SendResult(success=True, message_id=str(msg.message_id))
+        except Exception as e:
+            logger.warning("[%s] send_matilde_document failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
     async def send_clarify(
         self,
         chat_id: str,
@@ -4341,7 +4741,11 @@ class TelegramAdapter(BasePlatformAdapter):
         query_chat = getattr(query_message, "chat", None)
         query_chat_type = getattr(query_chat, "type", None)
         query_thread_id = getattr(query_message, "message_thread_id", None)
-        query_user_name = getattr(query.from_user, "first_name", None)
+        query_user_name = getattr(getattr(query, "from_user", None), "first_name", None)
+
+        if await self._dispatch_registered_callback(
+                data, update=update, context=context, query=query):
+            return
 
         # --- Model picker callbacks ---
         if data.startswith(("mp:", "mpg:", "mm:", "mc:", "mb", "mx", "mg:")):
@@ -4360,6 +4764,50 @@ class TelegramAdapter(BasePlatformAdapter):
                 query_thread_id=query_thread_id,
                 query_user_name=query_user_name,
             )
+            return
+
+        # --- Matilde stateless approval callbacks (matilde:corrToken:decision) ---
+        if data.startswith("matilde:"):
+            parts = data.split(":", 2)
+            if len(parts) == 3:
+                _, corrToken, decision = parts
+                sender_id = getattr(getattr(query, "from_user", None), "id", None)
+                if not has_authenticated_sender(sender_id):
+                    await query.answer(text="This action could not be verified.")
+                    return
+
+                await query.answer(text="Submitting decision...")
+
+                message_id = getattr(query_message, "message_id", None)
+                callback_id = getattr(query, "id", None)
+                callback_url = os.environ.get(
+                    "MATILDE_CALLBACK_URL", "http://localhost:3000/callback"
+                )
+                callback_token = os.environ.get("MATILDE_CALLBACK_TOKEN")
+
+                async def clear_keyboard(_outcome: str) -> None:
+                    try:
+                        await query.edit_message_text(
+                            text=self.format_message(f"Decision recorded: {decision}"),
+                            parse_mode=ParseMode.MARKDOWN_V2,
+                            reply_markup=None,
+                        )
+                    except Exception:
+                        pass  # non-fatal if edit fails
+
+                result = await submit_matilde_callback(
+                    callback_url=callback_url,
+                    callback_token=callback_token,
+                    corr_token=corrToken,
+                    decision=decision,
+                    chat_id=query_chat_id,
+                    message_id=message_id,
+                    callback_id=callback_id,
+                    sender_id=sender_id,
+                    on_retry_resolved=clear_keyboard,
+                )
+                if result.should_clear_keyboard:
+                    await clear_keyboard(result.outcome)
             return
 
         # --- Exec approval callbacks (ea:choice:id) ---
@@ -6432,6 +6880,55 @@ class TelegramAdapter(BasePlatformAdapter):
         """
         return getattr(update, "effective_message", None) or getattr(update, "message", None)
 
+    async def _forward_to_matilde_front(self, update: Update) -> bool:
+        """Forward an inbound text update to matilde-core's front door.
+
+        When ``MATILDE_FRONT_FORWARD`` is truthy, matilde-core owns plain
+        text conversations end to end: the raw Telegram update JSON is
+        POSTed to ``{MATILDE_CORE_URL}/front/inbound`` and the message is
+        swallowed here instead of being handed to the agent pipeline.
+        matilde-core parses sender/chat/text itself and is fail-closed on
+        unknown senders, so this adapter does not need to pre-filter.
+
+        Returns True if the message was forwarded (or dropped due to
+        misconfiguration) and should not reach the agent. Returns False when
+        the flag is off, in which case the caller proceeds as before.
+
+        See bead MATILDE-c1s.
+        """
+        if os.environ.get("MATILDE_FRONT_FORWARD", "").strip().lower() not in ("1", "true"):
+            return False
+
+        core_url = os.environ.get("MATILDE_CORE_URL", "").strip().rstrip("/")
+        if not core_url:
+            logger.warning(
+                "MATILDE_FRONT_FORWARD is enabled but MATILDE_CORE_URL is unset; "
+                "dropping inbound Telegram message instead of forwarding"
+            )
+            return True
+
+        headers = {}
+        bearer = os.environ.get("MATILDE_CORE_BEARER")
+        if bearer:
+            headers["Authorization"] = f"Bearer {bearer}"
+
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.post(
+                    f"{core_url}/front/inbound", json=update.to_dict(), headers=headers
+                )
+                resp.raise_for_status()
+        except Exception as exc:
+            # Matilde owns the conversation when the flag is on — never fall
+            # back to the agent pipeline, just log and swallow the message.
+            logger.warning(
+                "Failed to forward Telegram update to %s/front/inbound: %s", core_url, exc
+            )
+
+        return True
+
     async def _handle_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming text messages.
 
@@ -6441,6 +6938,8 @@ class TelegramAdapter(BasePlatformAdapter):
         """
         msg = self._effective_update_message(update)
         if not msg or not msg.text:
+            return
+        if await self._forward_to_matilde_front(update):
             return
         if not self._should_process_message(msg):
             if self._should_observe_unmentioned_group_message(msg):
@@ -6537,6 +7036,9 @@ class TelegramAdapter(BasePlatformAdapter):
         dispatching the combined message.
         """
         key = self._text_batch_key(event)
+        if self._is_text_batch_boundary(event.text):
+            self._dispatch_text_batch_boundary(key, event)
+            return
         existing = self._pending_text_batches.get(key)
         chunk_len = len(event.text or "")
         if existing is None:
@@ -6559,6 +7061,37 @@ class TelegramAdapter(BasePlatformAdapter):
         self._pending_text_batch_tasks[key] = asyncio.create_task(
             self._flush_text_batch(key)
         )
+
+    def _dispatch_text_batch_boundary(self, key: str, event: MessageEvent) -> None:
+        """Dispatch a registered control token as its own MessageEvent.
+
+        Any batch already pending for this session is dispatched first so the
+        user's original ordering survives, and the control token is never
+        buffered, so later text cannot append to it.
+        """
+        prior_task = self._pending_text_batch_tasks.pop(key, None)
+        if prior_task and not prior_task.done():
+            prior_task.cancel()
+        pending = self._pending_text_batches.pop(key, None)
+
+        async def _run() -> None:
+            if pending is not None:
+                logger.info(
+                    "[Telegram] Flushing text batch %s (%d chars) at control boundary",
+                    key, len(pending.text or ""),
+                )
+                await self.handle_message(pending)
+            await self.handle_message(event)
+
+        task = asyncio.create_task(_run())
+        # Kept out of ``_pending_text_batch_tasks`` on purpose: a later text
+        # message must not cancel an in-flight control dispatch.
+        tasks = getattr(self, "_pending_text_boundary_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._pending_text_boundary_tasks = tasks
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
 
     async def _flush_text_batch(self, key: str) -> None:
         """Wait for the quiet period then dispatch the aggregated text.

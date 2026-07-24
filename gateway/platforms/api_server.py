@@ -4337,6 +4337,451 @@ class APIServerAdapter(BasePlatformAdapter):
             "resolved": resolved,
         })
 
+    def _resolve_live_adapter(self, platform: "Platform"):
+        """Return the live gateway adapter for *platform*, or ``None``.
+
+        Resolves through the running gateway runner (``gateway.run``) so the
+        approval prompt is rendered by the same long-lived adapter instance
+        that owns the platform connection. Returns ``None`` from cron /
+        standalone contexts where no runner is active. Split out as a method
+        so tests can patch it with a mock adapter.
+        """
+        try:
+            from gateway.run import _gateway_runner_ref
+            runner = _gateway_runner_ref()
+        except Exception:
+            return None
+        if runner is None:
+            return None
+        return getattr(runner, "adapters", {}).get(platform)
+
+    async def _handle_matilde_approval(self, request: "web.Request") -> "web.Response":
+        """POST /matilde/approval — render a stateless Matilde approval prompt.
+
+        Inbound seam for matilde-core (bead MATILDE-wbk): given a correlation
+        token and a target chat, render a buttoned approval prompt on the live
+        Telegram adapter via :meth:`TelegramAdapter.send_matilde_approval`.
+        Stateless by construction — the ``corrToken`` is carried inside each
+        button's ``callback_data`` (``matilde:<corrToken>:<decision>``); the
+        fork holds no per-approval state.
+
+        Request JSON contract::
+
+            {
+              "channelRef": "telegram:<chatId>",   # OR "chatId": "<chatId>"
+              "corrToken":  "<opaque correlation token>",   # required
+              "options":    ["approve", "reject"],          # optional
+              "message":    "Awaiting approval...",         # optional
+              "idempotencyKey": "<exec>:<step>"             # optional
+            }
+
+        Responses::
+
+            200  {"success": true,  "messageId": "<telegram message id>"}
+            400  {"success": false, "error": "<reason>"}   # bad/missing body
+            401  (OpenAI-style)                            # bad/missing bearer
+            502  {"success": false, "error": "<reason>"}   # no live adapter / send failed
+
+        Idempotency (MATILDE-k79): BEST-EFFORT, in-memory per process, mirroring
+        :meth:`_handle_matilde_document`. A repeated ``idempotencyKey`` returns
+        the cached messageId WITHOUT re-rendering a second visible prompt - the
+        fork-side guard for the sacred no-duplicate-prompt invariant when
+        matilde-core retries an approval send of ambiguous outcome. Does NOT
+        survive a restart and is not shared across replicas.
+
+        Auth reuses the API server's ``API_SERVER_KEY`` bearer convention
+        (:meth:`_check_auth`). When no key is configured the route relies on
+        the private network / netns isolation (finalized in bead at4).
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"success": False, "error": "Invalid JSON"}, status=400
+            )
+
+        corr_token = str(body.get("corrToken", "")).strip()
+        if not corr_token:
+            return web.json_response(
+                {"success": False, "error": "corrToken is required"}, status=400
+            )
+
+        # Resolve the target chat. Accept an explicit ``chatId`` or a
+        # ``channelRef`` of the form ``telegram:<chatId>``. The platform
+        # prefix is informational today (Telegram is the only adapter with a
+        # Matilde approval surface); strip it to recover the chat id.
+        chat_id = body.get("chatId")
+        channel_ref = body.get("channelRef")
+        if not chat_id and channel_ref:
+            ref = str(channel_ref)
+            chat_id = ref.split(":", 1)[1] if ":" in ref else ref
+        if not chat_id:
+            return web.json_response(
+                {"success": False, "error": "channelRef or chatId is required"},
+                status=400,
+            )
+
+        options = body.get("options")
+        if options is not None and not isinstance(options, list):
+            return web.json_response(
+                {"success": False, "error": "options must be a list of strings"},
+                status=400,
+            )
+        message = body.get("message", "Awaiting approval...")
+        idem_key = str(body.get("idempotencyKey") or "").strip() or None
+
+        # Best-effort in-memory idempotency: replay the cached messageId without
+        # rendering a second visible prompt. Lazily initialised so no __init__
+        # change is needed. Mirrors _handle_matilde_document.
+        idem_cache = getattr(self, "_matilde_approval_idem", None)
+        if idem_cache is None:
+            idem_cache = {}
+            self._matilde_approval_idem = idem_cache
+        if idem_key and idem_key in idem_cache:
+            return web.json_response(
+                {"success": True, "messageId": idem_cache[idem_key]}
+            )
+
+        adapter = self._resolve_live_adapter(Platform.TELEGRAM)
+        if adapter is None or not hasattr(adapter, "send_matilde_approval"):
+            return web.json_response(
+                {
+                    "success": False,
+                    "error": "No live Telegram adapter in the running gateway",
+                },
+                status=502,
+            )
+
+        try:
+            result = await adapter.send_matilde_approval(
+                chat_id=str(chat_id),
+                corrToken=corr_token,
+                options=options,
+                message=message,
+            )
+        except Exception as exc:
+            logger.exception("[api_server] matilde approval send failed")
+            return web.json_response(
+                {"success": False, "error": str(exc)}, status=502
+            )
+
+        if not getattr(result, "success", False):
+            return web.json_response(
+                {
+                    "success": False,
+                    "error": getattr(result, "error", None) or "send failed",
+                },
+                status=502,
+            )
+
+        message_id = getattr(result, "message_id", None)
+        if idem_key and message_id is not None:
+            idem_cache[idem_key] = message_id
+        return web.json_response({"success": True, "messageId": message_id})
+
+    def _matilde_resolve_chat(self, body: dict):
+        """Extract chat_id from a Matilde route request body.
+
+        Accepts ``channelRef`` (``telegram:<chatId>``) or bare ``chatId``.
+        Returns the chat id string, or ``None`` if neither is present.
+        """
+        chat_id = body.get("chatId")
+        channel_ref = body.get("channelRef")
+        if not chat_id and channel_ref:
+            ref = str(channel_ref)
+            chat_id = ref.split(":", 1)[1] if ":" in ref else ref
+        return chat_id or None
+
+    async def _handle_matilde_message(self, request: "web.Request") -> "web.Response":
+        """POST /matilde/message — send a text message via the live Telegram adapter.
+
+        Body: ``{channelRef, text, idempotencyKey?}``
+        Response 200: ``{success, messageId}``
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON"}, status=400)
+
+        text = str(body.get("text", "")).strip()
+        if not text:
+            return web.json_response({"success": False, "error": "text is required"}, status=400)
+
+        chat_id = self._matilde_resolve_chat(body)
+        if not chat_id:
+            return web.json_response(
+                {"success": False, "error": "channelRef or chatId is required"}, status=400
+            )
+
+        adapter = self._resolve_live_adapter(Platform.TELEGRAM)
+        if adapter is None or not hasattr(adapter, "send_matilde_text"):
+            return web.json_response(
+                {"success": False, "error": "No live Telegram adapter in the running gateway"},
+                status=502,
+            )
+
+        try:
+            result = await adapter.send_matilde_text(chat_id=str(chat_id), text=text)
+        except Exception as exc:
+            logger.exception("[api_server] matilde message send failed")
+            return web.json_response({"success": False, "error": str(exc)}, status=502)
+
+        if not getattr(result, "success", False):
+            return web.json_response(
+                {"success": False, "error": getattr(result, "error", None) or "send failed"},
+                status=502,
+            )
+
+        return web.json_response({"success": True, "messageId": getattr(result, "message_id", None)})
+
+    async def _handle_matilde_message_edit(self, request: "web.Request") -> "web.Response":
+        """POST /matilde/message/edit — edit an existing message via the live Telegram adapter.
+
+        Body: ``{channelRef, messageId, text, clearButtons}``
+        Response 200: ``{success, messageId}``
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON"}, status=400)
+
+        text = str(body.get("text", "")).strip()
+        if not text:
+            return web.json_response({"success": False, "error": "text is required"}, status=400)
+
+        message_id = body.get("messageId")
+        if not message_id:
+            return web.json_response({"success": False, "error": "messageId is required"}, status=400)
+
+        chat_id = self._matilde_resolve_chat(body)
+        if not chat_id:
+            return web.json_response(
+                {"success": False, "error": "channelRef or chatId is required"}, status=400
+            )
+
+        clear_buttons = bool(body.get("clearButtons", True))
+
+        adapter = self._resolve_live_adapter(Platform.TELEGRAM)
+        if adapter is None or not hasattr(adapter, "edit_matilde_message"):
+            return web.json_response(
+                {"success": False, "error": "No live Telegram adapter in the running gateway"},
+                status=502,
+            )
+
+        try:
+            result = await adapter.edit_matilde_message(
+                chat_id=str(chat_id),
+                message_id=str(message_id),
+                text=text,
+                clear_buttons=clear_buttons,
+            )
+        except Exception as exc:
+            logger.exception("[api_server] matilde message edit failed")
+            return web.json_response({"success": False, "error": str(exc)}, status=502)
+
+        if not getattr(result, "success", False):
+            return web.json_response(
+                {"success": False, "error": getattr(result, "error", None) or "send failed"},
+                status=502,
+            )
+
+        return web.json_response({"success": True, "messageId": getattr(result, "message_id", None)})
+
+    async def _handle_matilde_typing(self, request: "web.Request") -> "web.Response":
+        """POST /matilde/typing — send a typing indicator via the live Telegram adapter.
+
+        Body: ``{channelRef, action}``
+        Response 200: ``{success}``
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON"}, status=400)
+
+        chat_id = self._matilde_resolve_chat(body)
+        if not chat_id:
+            return web.json_response(
+                {"success": False, "error": "channelRef or chatId is required"}, status=400
+            )
+
+        action = str(body.get("action", "typing"))
+
+        adapter = self._resolve_live_adapter(Platform.TELEGRAM)
+        if adapter is None or not hasattr(adapter, "send_matilde_typing"):
+            return web.json_response(
+                {"success": False, "error": "No live Telegram adapter in the running gateway"},
+                status=502,
+            )
+
+        try:
+            result = await adapter.send_matilde_typing(chat_id=str(chat_id), action=action)
+        except Exception as exc:
+            logger.exception("[api_server] matilde typing send failed")
+            return web.json_response({"success": False, "error": str(exc)}, status=502)
+
+        return web.json_response({"success": getattr(result, "success", False)})
+
+    async def _handle_matilde_react(self, request: "web.Request") -> "web.Response":
+        """POST /matilde/react — set a reaction on a message via the live Telegram adapter.
+
+        Body: ``{channelRef, messageId, reaction}``
+        Response 200: ``{success}``
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "Invalid JSON"}, status=400)
+
+        message_id = body.get("messageId")
+        if not message_id:
+            return web.json_response({"success": False, "error": "messageId is required"}, status=400)
+
+        reaction = body.get("reaction")
+        if reaction is None:
+            return web.json_response({"success": False, "error": "reaction is required"}, status=400)
+
+        chat_id = self._matilde_resolve_chat(body)
+        if not chat_id:
+            return web.json_response(
+                {"success": False, "error": "channelRef or chatId is required"}, status=400
+            )
+
+        adapter = self._resolve_live_adapter(Platform.TELEGRAM)
+        if adapter is None or not hasattr(adapter, "react_matilde"):
+            return web.json_response(
+                {"success": False, "error": "No live Telegram adapter in the running gateway"},
+                status=502,
+            )
+
+        try:
+            result = await adapter.react_matilde(
+                chat_id=str(chat_id),
+                message_id=str(message_id),
+                reaction=reaction,
+            )
+        except Exception as exc:
+            logger.exception("[api_server] matilde react failed")
+            return web.json_response({"success": False, "error": str(exc)}, status=502)
+
+        return web.json_response({"success": getattr(result, "success", False)})
+
+    async def _handle_matilde_document(self, request: "web.Request") -> "web.Response":
+        """POST /matilde/document — deliver an artifact as a native Telegram file.
+
+        Request is ``multipart/form-data`` (NOT JSON — the other /matilde/*
+        routes are JSON, this one carries binary bytes). Parts:
+          - ``file``          the binary artifact (filename in its part header)
+          - ``channelRef``    ``telegram:<chatId>`` or bare ``chatId``
+          - ``filename``      (optional) overrides the file part's filename
+          - ``mimeType``      (optional)
+          - ``caption``       (optional)
+          - ``idempotencyKey``(optional) best-effort in-memory dedup per key
+
+        Response 200: ``{"success": true,  "messageId": "<id>"}``
+                 400  ``{"success": false, "error": "<reason>"}``  bad/missing body
+                 401  bad/missing bearer (``_check_auth``)
+                 502  ``{"success": false, "error": "<reason>"}``  no adapter / send failed
+
+        Idempotency (MATILDE-0ig, finding #7): dedup is BEST-EFFORT and
+        in-memory per process — a repeated ``idempotencyKey`` returns the cached
+        messageId WITHOUT re-sending. It does NOT survive a Hermes restart and is
+        not shared across replicas; matilde-core still derives a stable key so a
+        same-process saga retry never double-posts.
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            data = await request.post()
+        except Exception:
+            return web.json_response(
+                {"success": False, "error": "Invalid multipart body"}, status=400
+            )
+
+        file_field = data.get("file")
+        if file_field is None or not hasattr(file_field, "file"):
+            return web.json_response(
+                {"success": False, "error": "file part is required"}, status=400
+            )
+        file_bytes = file_field.file.read()
+        filename = str(data.get("filename") or getattr(file_field, "filename", "") or "").strip()
+        if not filename:
+            return web.json_response(
+                {"success": False, "error": "filename is required"}, status=400
+            )
+
+        chat_id = self._matilde_resolve_chat(data)
+        if not chat_id:
+            return web.json_response(
+                {"success": False, "error": "channelRef or chatId is required"}, status=400
+            )
+
+        mime_type = data.get("mimeType") or None
+        caption = data.get("caption") or None
+        idem_key = str(data.get("idempotencyKey") or "").strip() or None
+
+        # Best-effort in-memory idempotency: replay the cached messageId without
+        # re-sending. Lazily initialised so no __init__ change is needed.
+        idem_cache = getattr(self, "_matilde_doc_idem", None)
+        if idem_cache is None:
+            idem_cache = {}
+            self._matilde_doc_idem = idem_cache
+        if idem_key and idem_key in idem_cache:
+            return web.json_response(
+                {"success": True, "messageId": idem_cache[idem_key]}
+            )
+
+        adapter = self._resolve_live_adapter(Platform.TELEGRAM)
+        if adapter is None or not hasattr(adapter, "send_matilde_document"):
+            return web.json_response(
+                {"success": False, "error": "No live Telegram adapter in the running gateway"},
+                status=502,
+            )
+
+        try:
+            result = await adapter.send_matilde_document(
+                chat_id=str(chat_id),
+                file=file_bytes,
+                filename=filename,
+                caption=caption,
+                mime_type=mime_type,
+            )
+        except Exception as exc:
+            logger.exception("[api_server] matilde document send failed")
+            return web.json_response({"success": False, "error": str(exc)}, status=502)
+
+        if not getattr(result, "success", False):
+            return web.json_response(
+                {"success": False, "error": getattr(result, "error", None) or "send failed"},
+                status=502,
+            )
+
+        message_id = getattr(result, "message_id", None)
+        if idem_key and message_id is not None:
+            idem_cache[idem_key] = message_id
+        return web.json_response({"success": True, "messageId": message_id})
+
     async def _handle_stop_run(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs/{run_id}/stop — interrupt a running agent."""
         auth_err = self._check_auth(request)
@@ -4467,6 +4912,19 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
             self._app.router.add_post("/v1/runs/{run_id}/approval", self._handle_run_approval)
             self._app.router.add_post("/v1/runs/{run_id}/stop", self._handle_stop_run)
+            # Matilde deterministic-approval seam: matilde-core POSTs here to
+            # render a stateless buttoned approval prompt on a chat platform
+            # (currently Telegram). Contract consumed by bead MATILDE-wbk.
+            self._app.router.add_post("/matilde/approval", self._handle_matilde_approval)
+            # Matilde outbound transport routes (bead MATILDE-x9k): async saga
+            # notices and interactivity — text, edit, typing, react.
+            self._app.router.add_post("/matilde/message", self._handle_matilde_message)
+            self._app.router.add_post("/matilde/message/edit", self._handle_matilde_message_edit)
+            self._app.router.add_post("/matilde/typing", self._handle_matilde_typing)
+            self._app.router.add_post("/matilde/react", self._handle_matilde_react)
+            # File delivery (bead MATILDE-0ig): artifact bytes stream in as
+            # multipart/form-data and go out via Telegram send_document.
+            self._app.router.add_post("/matilde/document", self._handle_matilde_document)
             # Store the adapter after native routes are registered. Local Hermes-Relay
             # bootstrap shims use this key as a feature-detection hook; registering
             # native routes first lets those shims no-op instead of shadowing the
